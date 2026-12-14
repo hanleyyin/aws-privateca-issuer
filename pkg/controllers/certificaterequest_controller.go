@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	acmpcatypes "github.com/aws/aws-sdk-go-v2/service/acmpca/types"
 	awspca "github.com/cert-manager/aws-privateca-issuer/pkg/aws"
@@ -53,6 +54,9 @@ type CertificateRequestReconciler struct {
 	CheckApprovedCondition bool
 	CredentialOptions      awspca.CredentialOptions
 }
+
+// RequeueAfter, unlike Requeue, bypasses the workqueue rate limiter that every CertificateRequest shares.
+const issuancePollInterval = 2 * time.Second
 
 // We put this in a variable to easily mock it
 var (
@@ -194,7 +198,7 @@ func (r *CertificateRequestReconciler) Reconcile(ctx context.Context, req ctrl.R
 			}
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{Requeue: true}, nil
+		return ctrl.Result{RequeueAfter: issuancePollInterval}, nil
 	}
 
 	pem, ca, err := provisioner.Get(ctx, cr, certArn, log)
@@ -202,7 +206,7 @@ func (r *CertificateRequestReconciler) Reconcile(ctx context.Context, req ctrl.R
 		var errorType *acmpcatypes.RequestInProgressException
 		if errors.As(err, &errorType) {
 			log.Info("certificate is still issuing")
-			return ctrl.Result{Requeue: true}, r.setStatus(ctx, cr, cmmeta.ConditionFalse, cmapi.CertificateRequestReasonPending, "waiting for certificate to be issued")
+			return ctrl.Result{RequeueAfter: issuancePollInterval}, r.setStatus(ctx, cr, cmmeta.ConditionFalse, cmapi.CertificateRequestReasonPending, "waiting for certificate to be issued")
 		}
 
 		log.Error(err, "failed to issue certificate from PCA")

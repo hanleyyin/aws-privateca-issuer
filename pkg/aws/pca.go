@@ -30,7 +30,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/aws/middleware"
-	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
@@ -114,23 +113,10 @@ type acmPCAClient interface {
 type PCAProvisioner struct {
 	pcaClient        acmPCAClient
 	arn              string
+	mu               sync.Mutex
 	signingAlgorithm *acmpcatypes.SigningAlgorithm
 	clock            func() time.Time
 	notBeforeOffset  *metav1.Duration
-}
-
-func GetConfig(ctx context.Context, client client.Client, iss api.GenericIssuer, opts CredentialOptions) (aws.Config, error) {
-	cfg, err := LoadConfig(ctx, client, iss, opts)
-
-	if err != nil {
-		return aws.Config{}, err
-	}
-
-	cfg.Retryer = func() aws.Retryer {
-		return retry.AddWithErrorCodes(retry.NewStandard(), (*acmpcatypes.RequestInProgressException)(nil).ErrorCode())
-	}
-
-	return cfg, nil
 }
 
 func LoadConfig(ctx context.Context, client client.Client, iss api.GenericIssuer, opts CredentialOptions) (aws.Config, error) {
@@ -241,7 +227,7 @@ func GetProvisioner(ctx context.Context, client client.Client, iss api.GenericIs
 		return p, nil
 	}
 
-	config, err := GetConfig(ctx, client, iss, opts)
+	config, err := LoadConfig(ctx, client, iss, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -254,9 +240,9 @@ func GetProvisioner(ctx context.Context, client client.Client, iss api.GenericIs
 		arn:             spec.Arn,
 		notBeforeOffset: spec.NotBeforeOffset,
 	}
-	collection.Store(name, provisioner)
+	actual, _ := collection.LoadOrStore(name, provisioner)
 
-	return provisioner, nil
+	return actual.(GenericProvisioner), nil
 }
 
 // idempotencyToken is limited to 64 ASCII characters, so make a fixed length hash.
@@ -284,7 +270,7 @@ func (p *PCAProvisioner) Sign(ctx context.Context, cr *cmapi.CertificateRequest,
 	// Consider it a "retry" if we try to re-create a cert with the same name in the same namespace
 	token := idempotencyToken(cr)
 
-	err := getSigningAlgorithm(ctx, p)
+	signingAlgorithm, err := getSigningAlgorithm(ctx, p)
 	if err != nil {
 		return err
 	}
@@ -293,7 +279,7 @@ func (p *PCAProvisioner) Sign(ctx context.Context, cr *cmapi.CertificateRequest,
 
 	issueParams := acmpca.IssueCertificateInput{
 		CertificateAuthorityArn: aws.String(p.arn),
-		SigningAlgorithm:        *p.signingAlgorithm,
+		SigningAlgorithm:        signingAlgorithm,
 		TemplateArn:             aws.String(pcaTemplateArn),
 		Csr:                     cr.Spec.Request,
 		Validity: &acmpcatypes.Validity{
@@ -341,9 +327,12 @@ func (p *PCAProvisioner) Get(ctx context.Context, cr *cmapi.CertificateRequest, 
 	return certPem, rootCA, nil
 }
 
-func getSigningAlgorithm(ctx context.Context, p *PCAProvisioner) error {
+func getSigningAlgorithm(ctx context.Context, p *PCAProvisioner) (acmpcatypes.SigningAlgorithm, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	if p.signingAlgorithm != nil {
-		return nil
+		return *p.signingAlgorithm, nil
 	}
 
 	describeParams := acmpca.DescribeCertificateAuthorityInput{
@@ -352,11 +341,11 @@ func getSigningAlgorithm(ctx context.Context, p *PCAProvisioner) error {
 	describeOutput, err := p.pcaClient.DescribeCertificateAuthority(ctx, &describeParams)
 
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	p.signingAlgorithm = &describeOutput.CertificateAuthority.CertificateAuthorityConfiguration.SigningAlgorithm
-	return nil
+	return *p.signingAlgorithm, nil
 }
 
 func (p *PCAProvisioner) now() time.Time {

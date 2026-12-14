@@ -59,6 +59,9 @@ spec:
             {{- if .Values.disableClientSideRateLimiting }}
             - -disable-client-side-rate-limiting
             {{- end }}
+            {{- with .Values.maxConcurrentReconciles }}
+            - --max-concurrent-reconciles={{ . }}
+            {{- end }}
             {{- if .Values.disableClusterIssuerAmbientCredentials }}
             - --cluster-issuer-ambient-credentials=false
             {{- end }}

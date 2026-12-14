@@ -31,6 +31,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -62,6 +63,7 @@ func main() {
 	var disableClientSideRateLimiting bool
 	var credentialOptions awspca.CredentialOptions
 	var legacySecretCredentials bool
+	var maxConcurrentReconciles int
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -78,6 +80,9 @@ func main() {
 		"Allow AWSPCAIssuers to use the controller's ambient AWS credentials.")
 	flag.BoolVar(&legacySecretCredentials, "legacy-secret-credentials", true,
 		"Allow issuers to use AWS access keys from a Secret (secretRef), which is deprecated. When false, issuers that set secretRef are not ready, and the controller reads no Secrets.")
+
+	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 5,
+		"The number of requests each controller reconciles at the same time.")
 
 	opts := zap.Options{
 		Development: false,
@@ -107,6 +112,9 @@ func main() {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "b858308c.awspca.cert-manager.io",
+		Controller: ctrlconfig.Controller{
+			MaxConcurrentReconciles: maxConcurrentReconciles,
+		},
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")

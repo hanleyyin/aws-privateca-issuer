@@ -26,6 +26,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +36,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/service/acmpca"
 	acmpcatypes "github.com/aws/aws-sdk-go-v2/service/acmpca/types"
 	issuerapi "github.com/cert-manager/aws-privateca-issuer/pkg/api/v1beta1"
@@ -675,7 +678,7 @@ func TestPCAGetConfig(t *testing.T) {
 			iss := new(issuerapi.AWSPCAIssuer)
 			require.NoError(t, fakeClient.Get(ctx, tc.name, iss))
 
-			config, err := GetConfig(ctx, fakeClient, iss, CredentialOptions{})
+			config, err := LoadConfig(ctx, fakeClient, iss, CredentialOptions{})
 
 			if tc.expectFailure && err == nil {
 				assert.Fail(t, "Expected an error but got none")
@@ -689,6 +692,12 @@ func TestPCAGetConfig(t *testing.T) {
 				creds, _ := config.Credentials.Retrieve(ctx)
 				assert.Equal(t, "ZXhhbXBsZQ==", creds.AccessKeyID)
 				assert.Equal(t, "ZXhhbXBsZQ==", creds.SecretAccessKey)
+
+				var retryer aws.Retryer = retry.NewStandard()
+				if config.Retryer != nil {
+					retryer = config.Retryer()
+				}
+				assert.False(t, retryer.IsErrorRetryable(&acmpcatypes.RequestInProgressException{}), "a pending certificate must return to the reconciler rather than retry inside the call")
 			}
 		})
 	}
@@ -837,7 +846,7 @@ func TestLoadConfigServiceAccountRef(t *testing.T) {
 
 func TestPCAGet(t *testing.T) {
 	type testCase struct {
-		provisioner   PCAProvisioner
+		provisioner   *PCAProvisioner
 		expectFailure bool
 		expectedChain string
 		expectedCert  string
@@ -845,13 +854,13 @@ func TestPCAGet(t *testing.T) {
 
 	tests := map[string]testCase{
 		"success": {
-			provisioner:   PCAProvisioner{arn: caArn, pcaClient: &workingACMPCAClient{}},
+			provisioner:   &PCAProvisioner{arn: caArn, pcaClient: &workingACMPCAClient{}},
 			expectFailure: false,
 			expectedChain: string([]byte(root + "\n")),
 			expectedCert:  string([]byte(cert + "\n" + intermediate + "\n")),
 		},
 		"failure-error-getCertificate": {
-			provisioner:   PCAProvisioner{arn: caArn, pcaClient: &errorACMPCAClient{}},
+			provisioner:   &PCAProvisioner{arn: caArn, pcaClient: &errorACMPCAClient{}},
 			expectFailure: true,
 		},
 	}
@@ -887,19 +896,19 @@ func TestPCAGet(t *testing.T) {
 
 func TestPCASign(t *testing.T) {
 	type testCase struct {
-		provisioner     PCAProvisioner
+		provisioner     *PCAProvisioner
 		expectFailure   bool
 		expectedCertArn string
 	}
 
 	tests := map[string]testCase{
 		"success": {
-			provisioner:     PCAProvisioner{arn: caArn, pcaClient: &workingACMPCAClient{}},
+			provisioner:     &PCAProvisioner{arn: caArn, pcaClient: &workingACMPCAClient{}},
 			expectFailure:   false,
 			expectedCertArn: "arn",
 		},
 		"failure-error-issueCertificate": {
-			provisioner:   PCAProvisioner{arn: caArn, pcaClient: &errorACMPCAClient{}},
+			provisioner:   &PCAProvisioner{arn: caArn, pcaClient: &errorACMPCAClient{}},
 			expectFailure: true,
 		},
 	}
@@ -929,6 +938,84 @@ func TestPCASign(t *testing.T) {
 				assert.Equal(t, cr.ObjectMeta.GetAnnotations()["aws-privateca-issuer/certificate-arn"], tc.expectedCertArn)
 			}
 		})
+	}
+}
+
+type countingDescribeClient struct {
+	workingACMPCAClient
+	describeCalls atomic.Int32
+}
+
+func (m *countingDescribeClient) DescribeCertificateAuthority(ctx context.Context, input *acmpca.DescribeCertificateAuthorityInput, opts ...func(*acmpca.Options)) (*acmpca.DescribeCertificateAuthorityOutput, error) {
+	m.describeCalls.Add(1)
+	return m.workingACMPCAClient.DescribeCertificateAuthority(ctx, input, opts...)
+}
+
+func TestGetSigningAlgorithmConcurrent(t *testing.T) {
+	client := &countingDescribeClient{}
+	provisioner := &PCAProvisioner{arn: caArn, pcaClient: client}
+
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			algorithm, err := getSigningAlgorithm(context.TODO(), provisioner)
+			assert.NoError(t, err)
+			assert.Equal(t, acmpcatypes.SigningAlgorithmSha256withecdsa, algorithm)
+		}()
+	}
+	wg.Wait()
+
+	assert.Equal(t, int32(1), client.describeCalls.Load())
+}
+
+func TestGetProvisionerConcurrentMissSharesOneProvisioner(t *testing.T) {
+	const workers = 5
+	secret := &v1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "issuer1-credentials"},
+		Data:       map[string][]byte{"AWS_ACCESS_KEY_ID": []byte("ZXhhbXBsZQ=="), "AWS_SECRET_ACCESS_KEY": []byte("ZXhhbXBsZQ==")},
+	}
+	var arrived atomic.Int32
+	allMissed := make(chan struct{})
+	fakeClient := fake.NewClientBuilder().
+		WithObjects(secret).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if arrived.Add(1) == workers {
+					close(allMissed)
+				}
+				<-allMissed
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	iss := &issuerapi.AWSPCAIssuer{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "issuer1"},
+		Spec: issuerapi.AWSPCAIssuerSpec{
+			SecretRef: issuerapi.AWSCredentialsSecretReference{SecretReference: v1.SecretReference{Name: "issuer1-credentials", Namespace: "ns1"}},
+			Region:    "us-east-1",
+			Arn:       caArn,
+		},
+	}
+	ClearProvisioners()
+	t.Cleanup(ClearProvisioners)
+
+	provisioners := make([]GenericProvisioner, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p, err := GetProvisioner(context.TODO(), fakeClient, iss, CredentialOptions{})
+			assert.NoError(t, err)
+			provisioners[i] = p
+		}()
+	}
+	wg.Wait()
+
+	for _, p := range provisioners[1:] {
+		assert.Same(t, provisioners[0], p)
 	}
 }
 

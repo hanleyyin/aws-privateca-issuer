@@ -125,6 +125,23 @@ false
 </tr>
 <tr>
 
+<td>maxConcurrentReconciles</td>
+<td>
+
+The number of CertificateRequests, and of each kind of issuer, the controller reconciles at the same time. With 1, one slow or flooded namespace delays issuance for every other namespace. When unset, the controller uses its default of 5.
+
+</td>
+<td>number</td>
+<td>
+
+```yaml
+null
+```
+
+</td>
+</tr>
+<tr>
+
 <td>disableClusterIssuerAmbientCredentials</td>
 <td>
 
