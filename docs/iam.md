@@ -120,7 +120,8 @@ To set it up:
 See [config/examples/issuer-with-service-account](../config/examples/issuer-with-service-account/issuer.yaml) for an example.
 
 By default, the chart also lets Issuers name the controller's own `ServiceAccount` in `serviceAccountRef`.
-Using the controller's own `ServiceAccount` there is deprecated, because it gives an Issuer the controller's IAM role even when ambient credentials are disabled for it.
+Using the controller's own `ServiceAccount` there is deprecated, because it gives an Issuer the controller's IAM role.
+The controller treats it as [ambient credentials](#ambient-credentials), so an Issuer can only name it when ambient credentials are enabled for its kind.
 To turn it off, set `enableLegacyControllerServiceAccountToken: false`, and add the controller's `ServiceAccount` to `serviceAccountTokenRequests` if you still need it.
 
 ## CAs in other accounts

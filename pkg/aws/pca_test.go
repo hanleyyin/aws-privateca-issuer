@@ -20,6 +20,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -715,6 +716,15 @@ func TestLoadConfigCredentials(t *testing.T) {
 	issuerAmbient := CredentialOptions{IssuerAmbientCredentials: true}
 	clusterIssuerAmbient := CredentialOptions{ClusterIssuerAmbientCredentials: true}
 	secretsDisabled := CredentialOptions{IssuerAmbientCredentials: true, ClusterIssuerAmbientCredentials: true, DisableLegacySecretCredentials: true}
+	controllerSA := func(namespace, name string) CredentialOptions {
+		return CredentialOptions{ControllerServiceAccount: types.NamespacedName{Namespace: namespace, Name: name}}
+	}
+	controllerSAIn := func(namespace string) CredentialOptions { return controllerSA(namespace, "aws-privateca-issuer") }
+	withAmbient := func(opts CredentialOptions, issuer, clusterIssuer bool) CredentialOptions {
+		opts.IssuerAmbientCredentials = issuer
+		opts.ClusterIssuerAmbientCredentials = clusterIssuer
+		return opts
+	}
 
 	tests := map[string]struct {
 		issuer      issuerapi.GenericIssuer
@@ -739,6 +749,15 @@ func TestLoadConfigCredentials(t *testing.T) {
 
 		"issuer-sa-ref-other-namespace":           {issuer: &issuerapi.AWSPCAIssuer{ObjectMeta: issuerMeta, Spec: withServiceAccount(issuerapi.AWSPCAIssuerSpec{}, "kube-system")}, expectedErr: ErrNamespaceMismatch},
 		"cluster-issuer-sa-ref-without-namespace": {issuer: &issuerapi.AWSPCAClusterIssuer{ObjectMeta: clusterIssuerMeta, Spec: withServiceAccount(issuerapi.AWSPCAIssuerSpec{}, "")}, expectedErr: ErrNamespaceRequired},
+
+		"issuer-sa-ref-other-sa":                         {issuer: &issuerapi.AWSPCAIssuer{ObjectMeta: issuerMeta, Spec: withServiceAccount(issuerapi.AWSPCAIssuerSpec{}, "")}, opts: controllerSAIn("ns1")},
+		"issuer-sa-ref-controller-sa-ambient-disallowed": {issuer: &issuerapi.AWSPCAIssuer{ObjectMeta: issuerMeta, Spec: withServiceAccount(issuerapi.AWSPCAIssuerSpec{}, "")}, opts: controllerSA("ns1", "sa"), expectedErr: ErrAmbientDisallowed},
+		"issuer-sa-ref-controller-sa-explicit-namespace": {issuer: &issuerapi.AWSPCAIssuer{ObjectMeta: issuerMeta, Spec: withServiceAccount(issuerapi.AWSPCAIssuerSpec{}, "ns1")}, opts: controllerSA("ns1", "sa"), expectedErr: ErrAmbientDisallowed},
+		"issuer-sa-ref-controller-sa-with-secret":        {issuer: &issuerapi.AWSPCAIssuer{ObjectMeta: issuerMeta, Spec: withServiceAccount(spec(""), "")}, opts: controllerSA("ns1", "sa"), expectedErr: ErrAmbientDisallowed},
+		"issuer-sa-ref-controller-sa-ambient-allowed":    {issuer: &issuerapi.AWSPCAIssuer{ObjectMeta: issuerMeta, Spec: withServiceAccount(issuerapi.AWSPCAIssuerSpec{}, "")}, opts: withAmbient(controllerSA("ns1", "sa"), true, false)},
+		"cluster-issuer-sa-ref-controller-sa-disallowed": {issuer: &issuerapi.AWSPCAClusterIssuer{ObjectMeta: clusterIssuerMeta, Spec: withServiceAccount(issuerapi.AWSPCAIssuerSpec{}, "ns1")}, opts: withAmbient(controllerSA("ns1", "sa"), true, false), expectedErr: ErrAmbientDisallowed},
+		"cluster-issuer-sa-ref-controller-sa-allowed":    {issuer: &issuerapi.AWSPCAClusterIssuer{ObjectMeta: clusterIssuerMeta, Spec: withServiceAccount(issuerapi.AWSPCAIssuerSpec{}, "ns1")}, opts: withAmbient(controllerSA("ns1", "sa"), false, true)},
+		"cluster-issuer-sa-ref-other-namespace":          {issuer: &issuerapi.AWSPCAClusterIssuer{ObjectMeta: clusterIssuerMeta, Spec: withServiceAccount(issuerapi.AWSPCAIssuerSpec{}, "ns2")}, opts: controllerSA("ns1", "sa")},
 	}
 
 	for name, tc := range tests {
@@ -833,6 +852,37 @@ func TestLoadConfigServiceAccountRef(t *testing.T) {
 	_, err = cfg.Credentials.Retrieve(context.TODO())
 	require.NoError(t, err)
 	assert.Equal(t, 1, stsCalls, "credentials are cached until the session expires")
+}
+
+func TestServiceAccountFromToken(t *testing.T) {
+	jwt := func(claims string) string {
+		return "e30." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".sig"
+	}
+	tests := map[string]struct {
+		token       string
+		expected    types.NamespacedName
+		expectedErr bool
+	}{
+		"service-account":       {token: jwt(`{"sub":"system:serviceaccount:aws-privateca-issuer:controller"}`) + "\n", expected: types.NamespacedName{Namespace: "aws-privateca-issuer", Name: "controller"}},
+		"user":                  {token: jwt(`{"sub":"alice"}`), expectedErr: true},
+		"empty-name":            {token: jwt(`{"sub":"system:serviceaccount:ns:"}`), expectedErr: true},
+		"extra-fields":          {token: jwt(`{"sub":"system:serviceaccount:ns:name:extra"}`), expectedErr: true},
+		"not-a-jwt":             {token: "opaque-token", expectedErr: true},
+		"payload-not-base64url": {token: "e30.!!!.sig", expectedErr: true},
+		"payload-not-json":      {token: jwt(`not json`), expectedErr: true},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			sa, err := ServiceAccountFromToken(tc.token)
+			if tc.expectedErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, sa)
+		})
+	}
 }
 
 func TestPCAGet(t *testing.T) {

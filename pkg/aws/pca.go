@@ -21,9 +21,12 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -71,6 +74,44 @@ type CredentialOptions struct {
 	// DisableLegacySecretCredentials rejects issuers that set secretRef, so that the controller never reads Secrets.
 	// AWS access keys from a Secret are deprecated.
 	DisableLegacySecretCredentials bool
+	// ControllerServiceAccount is the controller's own ServiceAccount. A serviceAccountRef that names it gives an
+	// issuer the controller's own AWS identity, so it counts as ambient credentials.
+	ControllerServiceAccount types.NamespacedName
+}
+
+func (o CredentialOptions) usesControllerIdentity(iss api.GenericIssuer) bool {
+	spec := iss.GetSpec()
+	if spec.ServiceAccountRef == nil {
+		return spec.SecretRef.Name == ""
+	}
+	if o.ControllerServiceAccount.Name == "" {
+		return false
+	}
+	namespace, err := resolveRefNamespace(iss, spec.ServiceAccountRef.Namespace)
+	return err == nil && types.NamespacedName{Namespace: namespace, Name: spec.ServiceAccountRef.Name} == o.ControllerServiceAccount
+}
+
+// ServiceAccountFromToken doesn't verify the token, so only use it on the controller's own token.
+func ServiceAccountFromToken(token string) (types.NamespacedName, error) {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) != 3 {
+		return types.NamespacedName{}, errors.New("token is not a JWT")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return types.NamespacedName{}, fmt.Errorf("decoding token payload: %w", err)
+	}
+	var claims struct {
+		Subject string `json:"sub"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return types.NamespacedName{}, fmt.Errorf("decoding token claims: %w", err)
+	}
+	fields := strings.Split(claims.Subject, ":")
+	if len(fields) != 4 || fields[0] != "system" || fields[1] != "serviceaccount" || fields[2] == "" || fields[3] == "" {
+		return types.NamespacedName{}, fmt.Errorf("token subject %q is not a ServiceAccount", claims.Subject)
+	}
+	return types.NamespacedName{Namespace: fields[2], Name: fields[3]}, nil
 }
 
 func (o CredentialOptions) canUseAmbientCredentials(iss api.GenericIssuer) bool {
@@ -138,7 +179,7 @@ func LoadConfig(ctx context.Context, client client.Client, iss api.GenericIssuer
 	if spec.SecretRef.Name != "" && opts.DisableLegacySecretCredentials {
 		return aws.Config{}, ErrSecretCredentialsDisabled
 	}
-	if spec.SecretRef.Name == "" && spec.ServiceAccountRef == nil && !opts.canUseAmbientCredentials(iss) {
+	if opts.usesControllerIdentity(iss) && !opts.canUseAmbientCredentials(iss) {
 		return aws.Config{}, ErrAmbientDisallowed
 	}
 

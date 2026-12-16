@@ -27,8 +27,10 @@ import (
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -89,6 +91,7 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
 	config := ctrl.GetConfigOrDie()
+	credentialOptions.ControllerServiceAccount = controllerServiceAccount(config)
 	if disableClientSideRateLimiting {
 		// A negative QPS and Burst indicates that the client should not have a rate limiter.
 		// Ref: https://github.com/kubernetes/kubernetes/blob/v1.24.0/staging/src/k8s.io/client-go/rest/config.go#L354-L364
@@ -168,4 +171,27 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+func controllerServiceAccount(config *rest.Config) types.NamespacedName {
+	token := config.BearerToken
+	if config.BearerTokenFile != "" {
+		data, err := os.ReadFile(config.BearerTokenFile)
+		if err != nil {
+			setupLog.Error(err, "unable to read the controller's ServiceAccount token")
+			return types.NamespacedName{}
+		}
+		token = string(data)
+	}
+	if token == "" {
+		setupLog.Info("not running as a ServiceAccount, so serviceAccountRef can't name the controller's own ServiceAccount")
+		return types.NamespacedName{}
+	}
+	sa, err := awspca.ServiceAccountFromToken(token)
+	if err != nil {
+		setupLog.Error(err, "unable to find the controller's ServiceAccount")
+		return types.NamespacedName{}
+	}
+	setupLog.Info("issuers that name the controller's ServiceAccount use ambient credentials", "serviceAccount", sa.String())
+	return sa
 }

@@ -203,7 +203,7 @@ serviceAccountTokenRequests:
 <td>enableLegacyControllerServiceAccountToken</td>
 <td>
 
-Lets issuers name the controller's own ServiceAccount in `serviceAccountRef`. Using the controller's own ServiceAccount token is deprecated: it gives an issuer the controller's own AWS identity, even when ambient credentials are disabled for it. This is enabled by default for backwards compatibility. It will default to false in a future release, and then be removed. To keep using the controller's ServiceAccount after that, add it to `serviceAccountTokenRequests`.
+Lets issuers name the controller's own ServiceAccount in `serviceAccountRef`. Using the controller's own ServiceAccount token is deprecated. It gives an issuer the controller's own AWS identity, so the controller treats it as ambient credentials, and an issuer can only use it when ambient credentials are enabled for its kind. This is enabled by default for backwards compatibility. It will default to false in a future release, and then be removed. To keep using the controller's ServiceAccount after that, add it to `serviceAccountTokenRequests`.
 
 </td>
 <td>bool</td>
